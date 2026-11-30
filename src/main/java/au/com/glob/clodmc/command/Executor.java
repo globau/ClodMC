@@ -12,4 +12,5 @@ public sealed interface Executor
         ExecutorESP,
         ExecutorESS,
         ExecutorP,
+        ExecutorPM,
         ExecutorPS {}

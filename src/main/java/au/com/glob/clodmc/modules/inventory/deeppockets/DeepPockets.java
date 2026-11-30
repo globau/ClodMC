@@ -2,7 +2,10 @@ package au.com.glob.clodmc.modules.inventory.deeppockets;
 
 import au.com.glob.clodmc.annotations.Audience;
 import au.com.glob.clodmc.annotations.Doc;
+import au.com.glob.clodmc.command.CommandBuilder;
+import au.com.glob.clodmc.command.CommandUsageError;
 import au.com.glob.clodmc.modules.Module;
+import au.com.glob.clodmc.util.Chat;
 import io.papermc.paper.event.player.PlayerPickItemEvent;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -25,6 +28,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.BlockStateMeta;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 @Doc(
     audience = Audience.PLAYER,
@@ -32,6 +36,49 @@ import org.jspecify.annotations.NullMarked;
     description = "When picking blocks, look inside held shulker boxes too")
 @NullMarked
 public class DeepPockets extends Module implements Listener {
+  private static final int HOTBAR_SIZE = 9;
+
+  public DeepPockets() {
+    CommandBuilder.build("pick")
+        .usage("/pick <item>")
+        .description("Select an item from your inventory or shulker boxes into your hotbar")
+        .completor(CommandBuilder.ITEM_COMPLETOR)
+        .executor(
+            (final Player player, final @Nullable Material material) -> {
+              if (material == null) {
+                throw new CommandUsageError();
+              }
+
+              final PlayerInventory playerInventory = player.getInventory();
+
+              // first try to find in player's inv
+              final int sourceSlot = findSlot(playerInventory, material);
+
+              if (sourceSlot != -1) {
+                // found in hotbar
+                if (sourceSlot < HOTBAR_SIZE) {
+                  playerInventory.setHeldItemSlot(sourceSlot);
+                  return;
+                }
+
+                // found in inventory
+                final int targetSlot = suitableHotbarSlot(playerInventory);
+                final ItemStack targetItemStack = playerInventory.getItem(targetSlot);
+                playerInventory.setItem(targetSlot, playerInventory.getItem(sourceSlot));
+                playerInventory.setItem(sourceSlot, targetItemStack);
+                playerInventory.setHeldItemSlot(targetSlot);
+
+              } else {
+                // check shulkers
+                try {
+                  this.pickMaterial(player, material, suitableHotbarSlot(playerInventory));
+                } catch (final DeepPocketsException e) {
+                  Chat.error(player, e.getMessage());
+                }
+              }
+            });
+  }
+
   // search shulker boxes when picking items from inventory
   @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
   public void onPlayerPickItem(final PlayerPickItemEvent event) {
@@ -42,8 +89,52 @@ public class DeepPockets extends Module implements Listener {
       return;
     }
 
+    try {
+      this.pickMaterial(player, event.getItem().getType(), event.getTargetSlot());
+    } catch (final DeepPocketsException _) {
+      playFailureSound(player);
+    }
+
+    // cancel the event as we've handled it
+    event.setCancelled(true);
+  }
+
+  // first storage slot holding a plain stack of the material, or -1
+  private static int findSlot(final PlayerInventory playerInventory, final Material material) {
+    final ItemStack plainItemStack = new ItemStack(material);
+    final @Nullable ItemStack[] contents = playerInventory.getStorageContents();
+    for (int slot = 0; slot < contents.length; slot++) {
+      if (plainItemStack.isSimilar(contents[slot])) {
+        return slot;
+      }
+    }
+    return -1;
+  }
+
+  // hotbar slot to pick into: first empty, then first unenchanted, starting from the held slot
+  private static int suitableHotbarSlot(final PlayerInventory playerInventory) {
+    final int heldSlot = playerInventory.getHeldItemSlot();
+    for (int i = 0; i < HOTBAR_SIZE; i++) {
+      final int slot = (heldSlot + i) % HOTBAR_SIZE;
+      final ItemStack itemStack = playerInventory.getItem(slot);
+      if (itemStack == null || itemStack.isEmpty()) {
+        return slot;
+      }
+    }
+    for (int i = 0; i < HOTBAR_SIZE; i++) {
+      final int slot = (heldSlot + i) % HOTBAR_SIZE;
+      final ItemStack itemStack = playerInventory.getItem(slot);
+      if (itemStack == null || itemStack.getEnchantments().isEmpty()) {
+        return slot;
+      }
+    }
+    return heldSlot;
+  }
+
+  private static void pickMaterial(
+      final Player player, final Material targetMaterial, final int targetSlot)
+      throws NoMatchingMaterial, NoInventorySpace {
     final PlayerInventory playerInventory = player.getInventory();
-    final Material targetMaterial = event.getItem().getType();
 
     // find slots with shulkers of any colour
     final List<Integer> playerSlots = new ArrayList<>();
@@ -75,8 +166,7 @@ public class DeepPockets extends Module implements Listener {
 
     // no matches
     if (shulkerItemStacks.isEmpty()) {
-      playFailureSound(player);
-      return;
+      throw new NoMatchingMaterial(targetMaterial);
     }
 
     // find the largest stack across all shulkers
@@ -95,7 +185,6 @@ public class DeepPockets extends Module implements Listener {
     final ItemStack shulkerItemStack = shulker.getInventory().getItem(shulkerSlot);
 
     // get itemstack from target slot
-    final int targetSlot = event.getTargetSlot();
     ItemStack targetItemStack = playerInventory.getItem(targetSlot);
 
     // if shulker is in the target slot, we need to move the shulker
@@ -106,8 +195,7 @@ public class DeepPockets extends Module implements Listener {
 
       // full inventory; failure
       if (emptySlot == -1) {
-        playFailureSound(player);
-        return;
+        throw new NoInventorySpace();
       }
 
       // move shulker into empty slot
@@ -137,9 +225,6 @@ public class DeepPockets extends Module implements Listener {
 
     // select the target in the hotbar
     playerInventory.setHeldItemSlot(targetSlot);
-
-    // cancel the event as we've handled it
-    event.setCancelled(true);
   }
 
   private static void playFailureSound(final Player player) {

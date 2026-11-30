@@ -6,10 +6,13 @@ import au.com.glob.clodmc.util.Logger;
 import io.papermc.paper.command.brigadier.BasicCommand;
 import io.papermc.paper.command.brigadier.CommandSourceStack;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.jspecify.annotations.NullMarked;
@@ -25,6 +28,7 @@ import org.jspecify.annotations.Nullable;
  *   <li>E - either player or console sender
  *   <li>P - player argument
  *   <li>S - string argument
+ *   <li>M - item material argument (eg. "stone" or "minecraft:stone")
  * </ul>
  *
  * <p>Executor types combine these codes to define command signatures (e.g., ExecutorEPS = either
@@ -48,6 +52,23 @@ public final class CommandBuilder {
   private @Nullable String permission;
 
   private static final List<CommandBuilder> builders = new ArrayList<>();
+
+  // completes item names for the first argument, namespaced only if the prefix includes a namespace
+  public static final CompletorS ITEM_COMPLETOR =
+      (final CommandSender _, final List<String> args) -> {
+        if (args.size() > 1) {
+          return List.of();
+        }
+        final String prefix = args.isEmpty() ? "" : args.getFirst().toLowerCase(Locale.ROOT);
+        final boolean namespaced = prefix.contains(":");
+        return Arrays.stream(Material.values())
+            .filter(CommandBuilder::isItem)
+            .map(
+                (Material material) ->
+                    namespaced ? material.getKey().toString() : material.getKey().getKey())
+            .filter((String name) -> name.startsWith(prefix))
+            .toList();
+      };
 
   private CommandBuilder(final String name) {
     this.name = name;
@@ -94,6 +115,12 @@ public final class CommandBuilder {
 
   // set executor for player commands with string argument
   public CommandBuilder executor(final ExecutorPS executor) {
+    this.executor = executor;
+    return this;
+  }
+
+  // set executor for player commands with item material argument
+  public CommandBuilder executor(final ExecutorPM executor) {
     this.executor = executor;
     return this;
   }
@@ -168,6 +195,7 @@ public final class CommandBuilder {
             final CommandSender sender =
                 Objects.requireNonNullElse(
                     commandSourceStack.getExecutor(), commandSourceStack.getSender());
+            assert sender != null;
 
             try {
               switch (that.executor) {
@@ -184,6 +212,8 @@ public final class CommandBuilder {
                     executorES.accept(new EitherCommandSender(sender), argToString(args, 0));
                 case final ExecutorPS executorPS ->
                     executorPS.accept(toPlayer(sender), argToString(args, 0));
+                case final ExecutorPM executorPM ->
+                    executorPM.accept(toPlayer(sender), argToMaterial(args, 0));
                 case final ExecutorESS executorESS ->
                     executorESS.accept(
                         new EitherCommandSender(sender),
@@ -218,6 +248,7 @@ public final class CommandBuilder {
             final CommandSender sender =
                 Objects.requireNonNullElse(
                     commandSourceStack.getExecutor(), commandSourceStack.getSender());
+            assert sender != null;
 
             final List<String> argsList = new ArrayList<>(List.of(args));
             return switch (that.completor) {
@@ -252,6 +283,22 @@ public final class CommandBuilder {
       throw new CommandError("Unknown player: %s".formatted(args[index]));
     }
     return player;
+  }
+
+  // parse item material argument from command args, with or without the minecraft namespace
+  private static @Nullable Material argToMaterial(final String[] args, final int index) {
+    if (args.length - 1 < index || args[index].isEmpty()) {
+      return null;
+    }
+    final Material material = Material.matchMaterial(args[index]);
+    if (material == null || !isItem(material)) {
+      throw new CommandError("Unknown item: %s".formatted(args[index]));
+    }
+    return material;
+  }
+
+  private static boolean isItem(final Material material) {
+    return !material.isLegacy() && material.isItem() && !material.isAir();
   }
 
   // parse string argument from command args

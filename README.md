@@ -62,6 +62,7 @@ While Clod-MC is open-source, pull requests are not accepted.
 - `/home` - Teleport home
 - `/homes` - List homes
 - `/invite` - Add a player to the whitelist
+- `/pick` - Select an item from your inventory or shulker boxes into your hotbar
 - `/seen` - Show time since player's last login
 - `/server-status` - Shows server status
 - `/sethome` - Sets a home to your current location
