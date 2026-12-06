@@ -7,13 +7,11 @@ import au.com.glob.clodmc.command.CommandUsageError;
 import au.com.glob.clodmc.modules.Module;
 import au.com.glob.clodmc.util.Chat;
 import io.papermc.paper.event.player.PlayerPickItemEvent;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
 import org.bukkit.GameMode;
 import org.bukkit.Material;
 import org.bukkit.Sound;
@@ -136,53 +134,37 @@ public class DeepPockets extends Module implements Listener {
       throws NoMatchingMaterial, NoInventorySpace {
     final PlayerInventory playerInventory = player.getInventory();
 
-    // find slots with shulkers of any colour
-    final List<Integer> playerSlots = new ArrayList<>();
+    // find shulkers of any colour, keyed by player slot
+    final Map<Integer, ShulkerBox> shulkers = new TreeMap<>();
     for (final Material shulkerMaterial : Tag.SHULKER_BOXES.getValues()) {
-      final HashMap<Integer, ? extends ItemStack> shulkers = playerInventory.all(shulkerMaterial);
-      playerSlots.addAll(shulkers.keySet());
-    }
-    Collections.sort(playerSlots);
-
-    // search for shulkers holding the target item
-    final List<ShulkerItemStack> shulkerItemStacks = new ArrayList<>();
-    for (final int playerSlot : playerSlots) {
-      // sanity check and cast
-      final ItemStack playerItemStack = playerInventory.getItem(playerSlot);
-      if (playerItemStack == null
-          || !(playerItemStack.getItemMeta() instanceof final BlockStateMeta playerBlockStateMeta)
-          || !(playerBlockStateMeta.getBlockState() instanceof final ShulkerBox shulker)) {
-        continue;
+      for (final Map.Entry<Integer, ? extends ItemStack> entry :
+          playerInventory.all(shulkerMaterial).entrySet()) {
+        if (entry.getValue().getItemMeta() instanceof final BlockStateMeta blockStateMeta
+            && blockStateMeta.getBlockState() instanceof final ShulkerBox shulker) {
+          shulkers.put(entry.getKey(), shulker);
+        }
       }
-
-      // find matching items inside shulker
-      final Inventory shulkerInventory = shulker.getInventory();
-      shulkerInventory.all(targetMaterial).entrySet().stream()
-          .map(
-              (Map.Entry<Integer, ? extends ItemStack> entry) ->
-                  new ShulkerItemStack(playerSlot, entry.getKey(), entry.getValue().getAmount()))
-          .forEach(shulkerItemStacks::add);
     }
 
-    // no matches
-    if (shulkerItemStacks.isEmpty()) {
+    // find the largest stack of the target material across all shulkers
+    @Nullable ShulkerItemStack largestShulkerStack = null;
+    for (final Map.Entry<Integer, ShulkerBox> shulkerEntry : shulkers.entrySet()) {
+      for (final Map.Entry<Integer, ? extends ItemStack> entry :
+          shulkerEntry.getValue().getInventory().all(targetMaterial).entrySet()) {
+        final int amount = entry.getValue().getAmount();
+        if (largestShulkerStack == null || amount > largestShulkerStack.amount) {
+          largestShulkerStack = new ShulkerItemStack(shulkerEntry.getKey(), entry.getKey(), amount);
+        }
+      }
+    }
+    if (largestShulkerStack == null) {
       throw new NoMatchingMaterial(targetMaterial);
     }
-
-    // find the largest stack across all shulkers
-    final ShulkerItemStack largestShulkerStack =
-        shulkerItemStacks.stream()
-            .max(Comparator.comparingInt((ShulkerItemStack itemStack) -> itemStack.amount))
-            .orElse(null);
-    int playerSlot = largestShulkerStack.playerSlot;
-    final int shulkerSlot = largestShulkerStack.shulkerSlot;
-
-    // grab stacks
-    final ItemStack playerItemStack = playerInventory.getItem(playerSlot);
-    final BlockStateMeta playerBlockStateMeta =
-        (BlockStateMeta) Objects.requireNonNull(playerItemStack).getItemMeta();
-    final ShulkerBox shulker = (ShulkerBox) playerBlockStateMeta.getBlockState();
-    final ItemStack shulkerItemStack = shulker.getInventory().getItem(shulkerSlot);
+    int sourcePlayerSlot = largestShulkerStack.playerSlot;
+    final int sourceShulkerSlot = largestShulkerStack.shulkerSlot;
+    final Inventory sourceInventory =
+        Objects.requireNonNull(shulkers.get(sourcePlayerSlot)).getInventory();
+    final ItemStack pickedItemStack = sourceInventory.getItem(sourceShulkerSlot);
 
     // get itemstack from target slot
     ItemStack targetItemStack = playerInventory.getItem(targetSlot);
@@ -201,30 +183,93 @@ public class DeepPockets extends Module implements Listener {
       // move shulker into empty slot
       playerInventory.setItem(emptySlot, targetItemStack);
       playerInventory.clear(targetSlot);
-
-      // only update source location if we moved the source shulker
-      if (playerSlot == targetSlot) {
-        playerSlot = emptySlot;
+      final ShulkerBox movedShulker = shulkers.remove(targetSlot);
+      if (movedShulker != null) {
+        shulkers.put(emptySlot, movedShulker);
+      }
+      if (sourcePlayerSlot == targetSlot) {
+        sourcePlayerSlot = emptySlot;
       }
 
       targetItemStack = null;
     }
 
     // replace target slot with stack from inside the shulker
-    playerInventory.setItem(targetSlot, shulkerItemStack);
+    playerInventory.setItem(targetSlot, pickedItemStack);
+    sourceInventory.clear(sourceShulkerSlot);
+    final Set<Integer> modifiedPlayerSlots = new HashSet<>();
+    modifiedPlayerSlots.add(sourcePlayerSlot);
 
-    // place the now-replaced target stack into the shulker
-    if (targetItemStack == null) {
-      shulker.getInventory().clear(shulkerSlot);
-    } else {
-      shulker.getInventory().setItem(shulkerSlot, targetItemStack);
+    // place the now-replaced target stack into a shulker
+    if (targetItemStack != null && !targetItemStack.isEmpty()) {
+      stashItemStack(
+          shulkers,
+          targetItemStack.clone(),
+          sourcePlayerSlot,
+          sourceShulkerSlot,
+          modifiedPlayerSlots);
     }
-    playerBlockStateMeta.setBlockState(shulker);
-    playerItemStack.setItemMeta(playerBlockStateMeta);
-    playerInventory.setItem(playerSlot, playerItemStack);
+
+    // write back changed shulkers
+    for (final int playerSlot : modifiedPlayerSlots) {
+      final ItemStack playerItemStack = Objects.requireNonNull(playerInventory.getItem(playerSlot));
+      final BlockStateMeta playerBlockStateMeta = (BlockStateMeta) playerItemStack.getItemMeta();
+      playerBlockStateMeta.setBlockState(Objects.requireNonNull(shulkers.get(playerSlot)));
+      playerItemStack.setItemMeta(playerBlockStateMeta);
+      playerInventory.setItem(playerSlot, playerItemStack);
+    }
 
     // select the target in the hotbar
     playerInventory.setHeldItemSlot(targetSlot);
+  }
+
+  // top up partial stacks of the same item in any shulker, then use an empty slot in a shulker
+  // already holding the material, otherwise fall back to the slot the picked stack came from
+  private static void stashItemStack(
+      final Map<Integer, ShulkerBox> shulkers,
+      final ItemStack itemStack,
+      final int fallbackPlayerSlot,
+      final int fallbackShulkerSlot,
+      final Set<Integer> modifiedPlayerSlots) {
+    for (final Map.Entry<Integer, ShulkerBox> entry : shulkers.entrySet()) {
+      final Inventory inventory = entry.getValue().getInventory();
+      for (int slot = 0; slot < inventory.getSize(); slot++) {
+        final ItemStack existing = inventory.getItem(slot);
+        if (existing == null || !existing.isSimilar(itemStack)) {
+          continue;
+        }
+        final int transfer =
+            Math.min(existing.getMaxStackSize() - existing.getAmount(), itemStack.getAmount());
+        if (transfer <= 0) {
+          continue;
+        }
+        existing.setAmount(existing.getAmount() + transfer);
+        inventory.setItem(slot, existing);
+        itemStack.setAmount(itemStack.getAmount() - transfer);
+        modifiedPlayerSlots.add(entry.getKey());
+        if (itemStack.isEmpty()) {
+          return;
+        }
+      }
+    }
+
+    for (final Map.Entry<Integer, ShulkerBox> entry : shulkers.entrySet()) {
+      final Inventory inventory = entry.getValue().getInventory();
+      if (!inventory.contains(itemStack.getType())) {
+        continue;
+      }
+      final int emptySlot = inventory.firstEmpty();
+      if (emptySlot != -1) {
+        inventory.setItem(emptySlot, itemStack);
+        modifiedPlayerSlots.add(entry.getKey());
+        return;
+      }
+    }
+
+    Objects.requireNonNull(shulkers.get(fallbackPlayerSlot))
+        .getInventory()
+        .setItem(fallbackShulkerSlot, itemStack);
+    modifiedPlayerSlots.add(fallbackPlayerSlot);
   }
 
   private static void playFailureSound(final Player player) {
